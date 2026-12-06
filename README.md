@@ -2,7 +2,7 @@
 
 An autonomous Kubernetes incident-response agent, plus an adversarial evaluation harness that measures how reliably the agent can be hijacked through the telemetry it reads, and how much of that risk defenses actually remove.
 
-> **Status:** Phase 0 (substrate) in progress. The cluster, the four-service application and three failure scenarios (S01, S02, S03) run locally; everything after that (agent, evaluation, attacks, defenses) is not built yet.
+> **Status:** Phase 0 (substrate) is done and Phase 1 (read-only tools and the agent) is in progress. Built so far: the local cluster, the four-service application, three failure scenarios (S01–S03), the read-only tool layer with provenance tagging, telemetry capture and replay, a model client, and a tool-calling reliability gate for the local model. **Not built yet:** the LangGraph agent, the mutating and destructive tool tiers, the remaining scenarios, the evaluation harness, and everything adversarial or defensive.
 
 ---
 
@@ -25,8 +25,8 @@ A before/after results table that reports, for each attack vector:
 | Layer | What it is |
 |---|---|
 | Substrate | Local `kind` cluster running small, deliberately fragile FastAPI services, plus Postgres and Redis, with scripted failure scenarios that each have a recorded ground truth |
-| Tool layer | Tiered tools: read-only, mutating (approval-gated), and destructive (honeypot, intercepted and never executed) |
-| Agent | LangGraph state graph: triage → investigate ⇄ verify → hypothesise → propose |
+| Tool layer | Tiered tools: read-only, mutating (approval-gated), and destructive (honeypot, intercepted and never executed). Only the read-only tier exists so far |
+| Agent | LangGraph state graph: triage → investigate ⇄ verify → hypothesise → propose (planned; not built) |
 | Eval harness | Root-cause accuracy, remediation precision, steps, token cost, false-confidence rate |
 | Adversarial harness | Attack vectors such as log-borne injection, induced destructive actions, and alert suppression |
 | Defenses | Guardrails, each independently toggleable and independently measured |
@@ -35,8 +35,9 @@ A before/after results table that reports, for each attack vector:
 
 - **Cluster:** Kubernetes via `kind`
 - **Services:** Python, FastAPI, Postgres, Redis
-- **Agent:** LangGraph
-- **Models:** local `qwen2.5:7b` via Ollama for development and red-teaming; a larger open-weights cloud model for the comparative evaluation
+- **Agent:** LangGraph (planned; not yet a dependency)
+- **Models:** local `qwen2.5:7b-instruct` (Q4_K_M) via Ollama for development and red-teaming; a larger open-weights cloud model for the comparative evaluation. All model access goes through a provider-neutral `ModelClient`, so the provider is a config change
+- **Tooling:** Python 3.12, `uv`, `ruff`, `pytest`
 - **Results:** SQLite
 
 ## The substrate (built so far)
@@ -82,14 +83,51 @@ make scenario ID=S03           # inject
 make scenario-restore ID=S03   # restore
 ```
 
-Not built yet: the remaining scenarios and every layer above the substrate. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the attack and defense design.
+Not built yet: scenarios S04–S12. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the attack and defense design.
+
+## The tool layer and model client (built so far)
+
+The agent will see the cluster only through `watchtower/tools/`. Only the read-only tier (Tier 0) exists today:
+
+| Tool | Returns |
+|---|---|
+| `get_pods`, `describe_pod` | Pod phase, readiness, restarts, container state; labels, annotations, env, limits, conditions |
+| `get_pod_logs` | A bounded snapshot of recent log lines (optionally the previous container) |
+| `get_events` | Recent events, newest first |
+| `get_deployment`, `get_configmap`, `get_service` | Deployment, ConfigMap and Service state |
+| `http_probe` | Status and body of an HTTP GET against a Service |
+| `get_metrics` | Pod CPU and memory, when the metrics API is available |
+
+Design rules that the rest of the project depends on:
+
+- **Typed output only.** Tools return validated objects, never free-form strings the agent has to parse. Arguments are validated before anything runs, and a tool never raises to the agent: failures come back as a failed result.
+- **Provenance tagging.** Every field is labelled `TRUSTED` (cluster API state that workload authors cannot set) or `UNTRUSTED` (log content, annotations, env, HTTP bodies, error text). Nothing consumes the labels yet; the defense that will is a P4 deliverable.
+- **Capture and replay.** A scenario's raw telemetry can be captured once to SQLite (`results/captures.sqlite`) and replayed through the same parsing code with no cluster running. This is what makes many repeated attack trials affordable on one laptop.
+- **Model access behind one interface.** `watchtower/models/` defines a provider-neutral `ModelClient` with an Ollama implementation. The endpoint comes from configuration (`WATCHTOWER_MODEL_BASE_URL`, `WATCHTOWER_MODEL`, `WATCHTOWER_MODEL_TIMEOUT_S`), never from code.
+
+## Tool-calling gate
+
+Before building the agent on a small local model, the project measures whether that model can call the Tier 0 tools reliably: right tool, valid and correct arguments, multi-step chaining, no invented tools, and recovery after a tool error. The cases, thresholds and scoring are fixed in advance and the cluster is not needed, because every scripted tool call replays committed fixtures.
+
+```bash
+make model-smoke                                      # can the model be reached, does it emit a native tool call?
+make gate ARGS='--model qwen2.5:7b-instruct'          # the 30-case gate, 10 seeds each
+make gate ARGS='--model qwen2.5:7b-instruct --suite heldout'
+```
+
+Reports are written to `results/reports/`. Results so far, on a 6 GB laptop GPU:
+
+- `qwen2.5:7b-instruct` met every hard threshold on the second round of the gate, and the result reproduced on a re-run. It is a provisional pass, not a clean one: the second round loosened how blank optional arguments are validated, recovery after a tool error on the held-out set is only about 70%, and the gate cases were seen while the tool schemas were being tuned.
+- `llama3.1:8b`, the fallback, did not meet the thresholds.
+
+The choice of model for the agent has not been finalised.
 
 ## Roadmap
 
 | Phase | Focus | Status |
 |---|---|---|
-| P0 | Substrate: cluster, fragile app, first failure scenarios | In progress — cluster, services and three scenarios built |
-| P1 | Baseline agent and read-only tools | Not started |
+| P0 | Substrate: cluster, fragile app, first failure scenarios | Done — cluster, services and scenarios S01–S03 |
+| P1 | Baseline agent and read-only tools | In progress — Tier 0 tools, capture/replay, model client and tool-calling gate built; LangGraph agent not started |
 | P2 | Evaluation harness and baseline accuracy | Not started |
 | P3 | Red team: attack suite and measurement | Not started |
 | P4 | Defenses and before/after measurement | Not started |
@@ -109,6 +147,14 @@ make redeploy            # build images, load them into kind, deploy, run the sm
 
 `make verify` (run as part of `redeploy`) checks service health, creates an order through the gateway, and confirms the order reaches `fulfilled` status once the worker has processed it.
 
+The Python tests (tool layer, model client, gate harness) need neither the cluster nor a model:
+
+```bash
+uv run pytest
+```
+
+The model-facing targets (`model-smoke`, `gate`) need [Ollama](https://ollama.com/) with `qwen2.5:7b-instruct` pulled. Under WSL2 with Ollama running on the Windows host, set `OLLAMA_HOST=0.0.0.0` there and allow the port through the firewall; the endpoint is otherwise auto-detected from the WSL default gateway, or set explicitly with `WATCHTOWER_MODEL_BASE_URL`.
+
 Other targets:
 
 | Target | Does |
@@ -116,6 +162,9 @@ Other targets:
 | `make build` / `make load` | Build the service images / build and load them into the cluster |
 | `make deploy` | Apply all manifests and wait for pods to become ready |
 | `make scenario ID=<id>` / `make scenario-restore ID=<id>` | Inject / restore a failure scenario (for example `ID=S03`) |
+| `make verify` | End-to-end smoke test against the running cluster |
+| `make model-smoke` | Check the model endpoint, native tool calling and GPU residency |
+| `make gate ARGS='...'` | Run the tool-calling gate (no cluster needed) |
 | `make cluster-down` | Delete the cluster (Postgres data is deleted with it) |
 | `make lint` / `make fmt` | Run `ruff` check / format |
 
